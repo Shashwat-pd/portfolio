@@ -1,0 +1,227 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>How Tables and Indexes Are Stored on Disk — Shashwat Poudel</title>
+    <meta
+      name="description"
+      content="Following one Postgres row from SELECT down to its raw bytes: heap pages, line pointers, tuples, ctids, and B-tree indexes."
+    />
+    <link
+      rel="canonical"
+      href="https://shashwatp.com.np/writeups/storage.html"
+    />
+    <link
+      rel="preload"
+      href="../assets/fonts/FiraCodeNerdFont-Regular.woff2"
+      as="font"
+      type="font/woff2"
+      crossorigin
+    />
+    <link rel="icon" href="../favicon.svg" type="image/svg+xml" />
+    <link rel="icon" href="../favicon.ico" sizes="32x32" />
+    <link rel="apple-touch-icon" href="../apple-touch-icon.png" />
+    <link rel="stylesheet" href="../styles.css" />
+  </head>
+  <body>
+    <main class="wrap">
+      <nav><a class="back" href="../index.html">← Home</a></nav>
+      <article class="article">
+        <h1 class="name">How Tables and Indexes Are Stored on Disk</h1>
+        <div class="content">
+<p>A table looks like a spreadsheet, right up until you go looking for it on disk. There, it is a plain file full of 8 KB blocks, and an index is another plain file full of 8 KB blocks that point into the first one.</p>
+<p>In this post I follow a single row, <code>id = 500000</code>, from the <code>SELECT</code> down to its raw bytes. Everything here is PostgreSQL 16, and all the output is real. If you want to play along, use a throwaway database:</p>
+<pre class="sql"><code>CREATE EXTENSION pageinspect;
+
+CREATE TABLE orders (id int, customer_id int, amount int, note text);
+
+INSERT INTO orders
+SELECT i, (i * 7919::bigint) % 50000, (i * 31::bigint) % 10000, 'order number ' || i
+FROM generate_series(1, 1000000) i;
+
+CREATE INDEX orders_id_idx ON orders (id);
+CREATE INDEX orders_customer_idx ON orders (customer_id);
+VACUUM ANALYZE orders;</code></pre>
+
+<h2 id="a-table-is-a-file">A table is a file</h2>
+<p>Postgres will tell you exactly which one:</p>
+<pre class="sql"><code>SELECT pg_relation_filepath('orders'), pg_relation_filepath('orders_id_idx');
+
+ pg_relation_filepath | pg_relation_filepath
+----------------------+----------------------
+ base/5/16429         | base/5/16434</code></pre>
+<p>Those paths are relative to the data directory, so we can just <code>ls</code> them:</p>
+<pre class="text"><code>60235776  16429        the table
+   32768  16429_fsm    free space map: which pages have room for new rows
+    8192  16429_vm     visibility map: which pages are visible to everyone
+22487040  16434        the index on id</code></pre>
+<p>The table file is 60,235,776 bytes. Divide by 8192 and you get exactly 7353 <strong>pages</strong>. The page is the unit Postgres reads and writes: ask for one 50-byte row and it fetches the whole 8 KB page around it. (Past 1 GB, the file is split into segments: <code>16429</code>, <code>16429.1</code>, and so on.)</p>
+<p>This file is called the <strong>heap</strong>, and the name is honest. Rows go wherever there is room, in no promised order.</p>
+
+<h2 id="inside-a-page">Inside a page</h2>
+<p>Here is page 0 of our table:</p>
+<pre class="text"><code>byte 0     +--------------------------------+
+           | page header (24 bytes)         |
+byte 24    +--------------------------------+
+           | line pointers, 4 bytes each    |
+           | [1] [2] [3] ... [136]          |
+           |          grows down            |
+byte 568   +--------------------------------+
+           | free space (8 bytes left)      |
+byte 576   +--------------------------------+
+           |          grows up              |
+           | row 136 ... row 3, row 2       |
+           | row 1                          |
+byte 8192  +--------------------------------+</code></pre>
+<p>Line pointers fill the page from the front, rows fill it from the back, and the page is full when they meet. The numbers add up: 24 + 136 × 4 = 568.</p>
+<p>Each line pointer says where its row starts and how long it is:</p>
+<pre class="sql"><code>SELECT lp, lp_off, lp_len FROM heap_page_items(get_raw_page('orders', 0)) LIMIT 3;
+
+ lp | lp_off | lp_len
+----+--------+--------
+  1 |   8136 |     51
+  2 |   8080 |     51
+  3 |   8024 |     51</code></pre>
+<p>Why bother with the extra hop? Because it lets Postgres shuffle rows around inside a page to reclaim space. The row moves, its line pointer is updated, and anyone who knew it as "page 0, item 2" never notices.</p>
+<p>That address, (page, item), is the <strong>ctid</strong>, and you can select it like any column:</p>
+<pre class="sql"><code>SELECT ctid, * FROM orders WHERE id IN (1, 500000);
+
+   ctid    |   id   | customer_id | amount |        note
+-----------+--------+-------------+--------+---------------------
+ (0,1)     |      1 |        7919 |     31 | order number 1
+ (3676,64) | 500000 |           0 |      0 | order number 500000</code></pre>
+<p>Our row lives on page 3676, item 64. Keep that in mind, we'll need it.</p>
+
+<h2 id="inside-a-row">Inside a row</h2>
+<p>Row 1 starts at byte 8136 and is 51 bytes long. No SQL needed, let's read it straight from the file:</p>
+<pre class="text"><code>$ dd if=16429 bs=1 skip=8136 count=51 | xxd
+
+00000000: dc02 0000 0000 0000 0000 0000 0000 0000  ................
+00000010: 0100 0400 0209 1800 0100 0000 ef1e 0000  ................
+00000020: 1f00 0000 1f6f 7264 6572 206e 756d 6265  .....order numbe
+00000030: 7220 31                                  r 1</code></pre>
+<p>Decoded (integers are little-endian here, so read their bytes backwards):</p>
+<pre class="text"><code>dc020000        xmin = 732, the transaction that inserted the row
+00000000        xmax = 0, nobody has deleted it
+00000000        command id
+000000000100    ctid = (0,1)
+0400 0209       column count (4) and status flags
+18              the data starts at byte 24
+00              padding
+-------------------------------- header ends, 24 bytes
+01000000        id = 1
+ef1e0000        customer_id = 7919
+1f000000        amount = 31
+1f              text length: 15 bytes, including this one
+6f72646572...   "order number 1"</code></pre>
+<p>Notice what is missing: column names and types. The row is just values laid end to end, and it only makes sense next to the table definition, which lives in the system catalogs.</p>
+<p>Also, 24 of the 51 bytes are header. If your table has very narrow rows, you are mostly storing paperwork.</p>
+
+<p>Whole rows sitting next to each other like this make Postgres a <strong>row store</strong>. A column store keeps each column's values together instead, which suits queries that read a few columns across a huge number of rows.</p>
+
+<h2 id="io-is-the-currency">I/O is the currency</h2>
+<p>An <strong>I/O</strong> is one request to read or write data in storage. You can't ask it for a row. The smallest thing Postgres asks for is a page, and a single I/O may bring back several. Most of making a query fast is making it need fewer of them.</p>
+<p>Two things follow from that:</p>
+<ul>
+<li><strong>You get the neighbours for free.</strong> Fetch row 1 and the other 135 rows on page 0 come along. Great if you wanted them, wasted work if you didn't.</li>
+<li><strong>Picking fewer columns doesn't shrink the page.</strong> When Postgres has to visit the heap, <code>SELECT note</code> reads the same heap pages as <code>SELECT *</code>. The star still costs you: more values to decode and send, large values stored outside the row to fetch, and no chance of answering from an index alone (more on that below).</li>
+</ul>
+<p>Not every read reaches the disk, though. Postgres looks in its own cache first (<code>shared_buffers</code>), then asks the operating system, which may have the page in <em>its</em> cache. Only when both miss does the disk get involved.</p>
+
+<h2 id="an-index-is-another-file">An index is another file</h2>
+<p>Without an index, finding <code>id = 500000</code> means reading all 7353 pages, since the heap promises no order. The index is a second file of 8 KB pages, arranged as a B-tree. Ours has 2745:</p>
+<pre class="text"><code>   1  metapage (says where the root is)
+   1  root page
+  10  internal pages
+2733  leaf pages</code></pre>
+<p>Leaf pages hold sorted entries, each one a key and a ctid. That's all an index entry is: <em>this value lives at that address</em>. The rest of the row isn't there.</p>
+<pre class="text"><code> key |  ctid
+-----+-------
+   1 | (0,1)
+   2 | (0,2)
+   3 | (0,3)</code></pre>
+<p>Each entry takes 16 bytes plus a 4-byte line pointer, so a leaf here fits 366 of them. The pages above hold keys too, but point to other index pages instead of rows. With hundreds of children per page, the tree stays very flat: one million rows, three levels.</p>
+<p>The index isn't free to read either. Its pages cost I/O just like the heap's, so size matters: the smaller the index, the more of it stays in memory. Ours is 21 MB next to a 57 MB table, which is easy to keep cached. An index that outgrows memory can send you to disk before you've even learned where the row is.</p>
+
+<h2 id="following-one-lookup">Following one lookup</h2>
+<p>Now let's walk to <code>id = 500000</code>, reading each index page with <code>bt_page_items</code>:</p>
+<pre class="text"><code>root, page 290
+    415777 -&gt; page 1145    &lt;- 500000 falls in here
+    519721 -&gt; page 1430
+
+internal, page 1145
+    499957 -&gt; page 1373    &lt;- and here
+    500323 -&gt; page 1374
+
+leaf, page 1373
+    500000 -&gt; ctid (3676,64)
+
+heap, page 3676, item 64
+    the row</code></pre>
+<p>Four pages. <code>EXPLAIN (ANALYZE, BUFFERS)</code> agrees:</p>
+<pre class="text"><code>Index Scan using orders_id_idx on orders (actual rows=1 loops=1)
+  Index Cond: (id = 500000)
+  Buffers: shared hit=4
+
+Seq Scan on orders (actual rows=1 loops=1)
+  Filter: (id = 500000)
+  Rows Removed by Filter: 999999
+  Buffers: shared hit=7353</code></pre>
+<p>4 pages against 7353. (<code>hit</code> means the pages were already in Postgres's cache, so these are pages touched, not trips to the disk.)</p>
+<p>And because an address is only arithmetic, we can do the last hop by hand. The line pointer for item 64 says offset 4608, so the row sits at byte 3676 × 8192 + 4608 = 30,118,400 of the file:</p>
+<pre class="text"><code>$ dd if=16429 bs=1 skip=30118400 count=56 | xxd
+
+00000000: dc02 0000 0000 0000 0000 0000 0000 5c0e  ..............\.
+00000010: 4000 0400 0209 1800 20a1 0700 0000 0000  @....... .......
+00000020: 0000 0000 296f 7264 6572 206e 756d 6265  ....)order numbe
+00000030: 7220 3530 3030 3030                      r 500000</code></pre>
+<p>There it is. We just ran an index lookup with <code>dd</code>.</p>
+
+<h2 id="what-this-explains">What this explains</h2>
+<h3 id="matching-rows-can-be-scattered">Matching rows can be scattered</h3>
+<p>Customer 42 has 20 orders. The index finds them after touching 3 pages, but the rows sit on 20 different heap pages:</p>
+<pre class="text"><code>Bitmap Heap Scan on orders (actual rows=20 loops=1)
+  Heap Blocks: exact=20
+  -&gt;  Bitmap Index Scan on orders_customer_idx (actual rows=20 loops=1)</code></pre>
+<p>Stretch that to a big slice of the table and reading the whole file in order gets cheaper. That's why the planner sometimes ignores your lovely index.</p>
+
+<h3 id="sometimes-the-heap-can-be-skipped">Sometimes the heap can be skipped</h3>
+<p>If a query only needs columns that are in the index, Postgres can answer from the index alone:</p>
+<pre class="text"><code>-- SELECT id FROM orders WHERE id BETWEEN 1000 AND 1100
+Index Only Scan using orders_id_idx on orders (actual rows=101 loops=1)
+  Heap Fetches: 0</code></pre>
+<p>There's a catch: index entries don't record which transactions can see a row. Postgres checks the visibility map (that <code>_vm</code> file) and still visits the heap for any page not marked as visible to everyone. <code>VACUUM</code> keeps that map fresh.</p>
+
+<h3 id="an-update-writes-a-new-row">An UPDATE writes a new row</h3>
+<p>Here's a one-row table after a single <code>UPDATE</code>:</p>
+<pre class="text"><code> lp | t_xmin | t_xmax | t_ctid
+----+--------+--------+--------
+  1 |    737 |    738 | (0,2)
+  2 |    738 |      0 | (0,2)</code></pre>
+<p>The old version is still there, stamped with the transaction that replaced it and pointing to its successor. It stays until no running transaction could need it and cleanup comes around. That leftover space is what people mean by <strong>bloat</strong>.</p>
+<p>A new version means a new ctid, so every index on the table may need a new entry too. Postgres can skip that when no indexed column changed and the new version fits on the same page (a <strong>HOT update</strong>). One more reason not to index everything in sight.</p>
+
+<h3 id="column-order-costs-space">Column order costs space</h3>
+<p>A <code>bigint</code> has to start at a multiple of 8 bytes, so a <code>bool</code> placed before it drags 7 bytes of padding along. Same columns, same million rows:</p>
+<pre class="text"><code>(bool, bigint, bool, bigint)   57 MB
+(bigint, bigint, bool, bool)   50 MB</code></pre>
+<p>Not worth losing sleep over, but free if you think of it before creating the table.</p>
+
+<h3 id="random-keys-make-bigger-indexes">Random keys make bigger indexes</h3>
+<p>Leaf pages are sorted, so a random key lands on a random page. When that page is full, it splits into two roughly half-full ones. I inserted a million random UUIDs into a table with a UUID primary key, and the index came out at 38 MB. After a <code>REINDEX</code>, which packs the same entries tightly, it was 30 MB. Increasing keys always land on the last page and mostly avoid this.</p>
+
+<h2 id="not-every-database-does-this">Not every database does this</h2>
+<p>Keeping the table in an unordered heap is a choice. MySQL's InnoDB stores the table <em>inside</em> the primary key's B-tree, with full rows in the leaf pages (16 KB each by default). This is called a <strong>clustered index</strong>, and Oracle calls its version an index-organized table.</p>
+<p>InnoDB's other indexes store the primary key instead of a physical address. So primary key lookups skip the extra hop, and lookups through any other index usually walk two trees. In Postgres every index, the primary key's included, is a separate structure pointing into the heap.</p>
+<p>This makes the choice of primary key a bigger deal in InnoDB. With random UUIDs, it isn't just small index entries landing on random pages and splitting them, it's the full rows. And every other index carries a copy of that UUID too.</p>
+
+<h2 id="conclusion">Conclusion</h2>
+<p>A table is a file of pages, a page is a small directory plus some rows, and an index is a sorted file of addresses. When a query is slow, a good first question is: <em>how many pages did it have to touch, and how many were already in memory?</em> <code>EXPLAIN (ANALYZE, BUFFERS)</code> will tell you: <code>hit</code> came from Postgres's cache, <code>read</code> had to be requested from the operating system.</p>
+<p>For what happens when an index is itself expensive to read, see <a href="search.html">my fight with a 10 GB trigram index</a>.</p>
+<p>/Happy Engineering!!</p>
+        </div>
+      </article>
+    </main>
+  </body>
+</html>
